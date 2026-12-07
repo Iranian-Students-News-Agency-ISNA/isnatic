@@ -1,0 +1,15 @@
+# Secrets and per-installation configuration
+/config.php
+
+# Runtime data: user records, news cache, logs (never commit user data)
+/data/*
+!/data/.htaccess
+!/data/.gitkeep
+
+# Logs and OS/editor noise
+error_log
+*.log
+.DS_Store
+.idea/
+.vscode/
+*.zip
