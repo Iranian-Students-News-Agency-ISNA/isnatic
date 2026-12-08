@@ -68,8 +68,13 @@ if ($AUTH && empty($_SESSION['ok'])) {
 function tailFile($file, $bytes = 12000) {
     if (!is_file($file)) return '';
     $size = filesize($file); $fp = fopen($file, 'r');
-    if ($size > $bytes) fseek($fp, -$bytes, SEEK_END);
-    $t = stream_get_contents($fp); fclose($fp); return $t;
+    $cut = $size > $bytes;
+    if ($cut) fseek($fp, -$bytes, SEEK_END);
+    $t = stream_get_contents($fp); fclose($fp);
+    // The seek may land inside a multi-byte UTF-8 character; drop the partial
+    // first line so later preg_*() calls with the /u flag never see invalid UTF-8.
+    if ($cut && ($nl = strpos($t, "\n")) !== false) $t = substr($t, $nl + 1);
+    return $t;
 }
 
 /** Aggregate everything the dashboard shows into one array (also served as JSON). */
@@ -106,7 +111,7 @@ function buildPayload() {
     // Cron health: parse the tail of cron.log.
     // Lines look like "YYYY-MM-DD HH:MM:SS - <message>".
     $log = trim(tailFile(DATA_DIR . '/cron.log'));
-    $lines = $log === '' ? [] : array_slice(preg_split('/\R/u', $log), -40);
+    $lines = $log === '' ? [] : array_slice(preg_split('/\r\n|\n|\r/', $log) ?: [], -40);
     $lastRun = null; $recent = []; $errors = 0;
     foreach ($lines as $ln) {
         if (preg_match('/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) - (.*)$/u', $ln, $m)) {
