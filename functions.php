@@ -41,6 +41,30 @@ function sendMessage($chatId, $text, $keyboard = null) {
     return tg('sendMessage', $p);
 }
 
+/** Send a photo by URL (Telegram fetches it) with an optional HTML caption. */
+function sendPhoto($chatId, $photoUrl, $caption = '') {
+    $p = ['chat_id' => $chatId, 'photo' => $photoUrl, 'parse_mode' => 'HTML'];
+    if ($caption !== '') $p['caption'] = $caption;
+    return tg('sendPhoto', $p);
+}
+
+/**
+ * Deliver a news item: photo on top with the text as caption (channel style).
+ * Falls back to a plain text message when there is no photo or Telegram rejects it.
+ */
+function sendNewsMessage($chatId, $text, $photoUrl = '') {
+    if ($photoUrl !== '') {
+        if (mb_strlen(strip_tags($text), 'UTF-8') <= 1000) {
+            $r = sendPhoto($chatId, $photoUrl, $text);
+            if (!empty($r['ok'])) return $r;
+        } else {
+            $r = sendPhoto($chatId, $photoUrl);
+            if (!empty($r['ok'])) return sendMessage($chatId, $text);
+        }
+    }
+    return sendMessage($chatId, $text);
+}
+
 /** Delete a message; a no-op when no id is given. */
 function deleteMsg($chatId, $messageId) {
     if ($messageId) tg('deleteMessage', ['chat_id' => $chatId, 'message_id' => $messageId]);
