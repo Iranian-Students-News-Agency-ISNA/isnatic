@@ -77,6 +77,90 @@ function tailFile($file, $bytes = 12000) {
     return $t;
 }
 
+/** Classify one cron.log message: returns [type, label, severity, feedId|null] or null when it is not a problem line. */
+function classifyCronLine($msg) {
+    $feed = preg_match('~rss/tp/(\d+)~', $msg, $f) ? (int)$f[1] : null;
+    if (mb_strpos($msg, 'خطای cURL') === 0) {
+        if (preg_match('/Could not resolve host/i', $msg))                          return ['dns', 'عدم شناسایی آدرس ایسنا (DNS)', 'warn', $feed];
+        if (preg_match('/Operation timed out/i', $msg))                             return ['timeout', 'timeout در دریافت فید', 'warn', $feed];
+        if (preg_match('/Connection timed out|Failed to connect|Could not connect/i', $msg)) return ['connect', 'عدم برقراری اتصال به ایسنا', 'warn', $feed];
+        if (preg_match('/SSL|TLS/i', $msg))                                         return ['tls', 'خطای اتصال امن (TLS/SSL)', 'warn', $feed];
+        if (preg_match('/reset|closed abruptly|Recv failure|Empty reply/i', $msg))  return ['reset', 'قطع شدن ارتباط حین دریافت', 'warn', $feed];
+        return ['curl', 'خطای شبکه‌ی دیگر', 'warn', $feed];
+    }
+    if (mb_strpos($msg, 'کد HTTP غیرمنتظره') === 0) {
+        $code = preg_match('/\((\d+)\)/', $msg, $h) ? $h[1] : '?';
+        return ['http' . $code, 'پاسخ خطای HTTP ' . $code . ' از ایسنا', 'warn', $feed];
+    }
+    if (mb_strpos($msg, 'پارس XML ناموفق') === 0)  return ['xml', 'فید نامعتبر (خطای XML)', 'bad', $feed];
+    if (mb_strpos($msg, 'هیچ آیتمی در فید') === 0) return ['empty', 'فید بدون خبر', 'warn', $feed];
+    return null;
+}
+
+/**
+ * Every problem seen in cron.log (feed errors, cron stoppages) and error_log (PHP errors) of the last 14 days,
+ * merged into incidents: events of one kind closer than a few minutes become one row with a count.
+ * Timestamps are Unix epoch; the page shows them in Tehran time.
+ */
+function buildIncidents($now) {
+    global $SERVICES;
+    $feedNames = [];
+    foreach ($SERVICES as $sv) $feedNames[(int)$sv['rss']] = $sv['name'];
+    $since = $now - 14 * 86400;
+    $open = []; $done = [];
+
+    $add = function ($key, $type, $label, $sev, $ts, $feed, $detail, $gap) use (&$open, &$done, $feedNames) {
+        if (isset($open[$key]) && $ts - $open[$key]['end'] <= $gap) {
+            $open[$key]['end'] = $ts; $open[$key]['count']++;
+        } else {
+            if (isset($open[$key])) $done[] = $open[$key];
+            $open[$key] = ['start' => $ts, 'end' => $ts, 'type' => $type, 'label' => $label, 'sev' => $sev,
+                           'count' => 1, 'feeds' => [], 'detail' => $detail];
+        }
+        if ($feed !== null) $open[$key]['feeds'][$feedNames[$feed] ?? ('فید ' . $feed)] = true;
+    };
+
+    // --- cron.log ---
+    $log = trim(tailFile(DATA_DIR . '/cron.log', 700000));
+    $prev = null;
+    foreach ($log === '' ? [] : (preg_split('/\r\n|\n|\r/', $log) ?: []) as $ln) {
+        if (!preg_match('/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) - (.*)$/u', $ln, $m)) continue;
+        $ts = strtotime($m[1]); if (!$ts) continue;
+        if ($prev !== null && $ts - $prev > 600 && $ts >= $since) {
+            $done[] = ['start' => $prev, 'end' => $ts, 'type' => 'gap', 'label' => 'توقف cron (اجرا نشده)', 'sev' => 'bad',
+                       'count' => 1, 'feeds' => [], 'detail' => ''];
+        }
+        $prev = $ts;
+        if ($ts < $since) continue;
+        $c = classifyCronLine($m[2]); if (!$c) continue;
+        $detail = preg_match('/ : (.*)$/u', $m[2], $d) ? $d[1] : preg_replace('~\s*برای\s*https?://\S+~u', '', $m[2]);
+        $add($c[0], $c[0], $c[1], $c[2], $ts, $c[3], mb_substr($detail, 0, 160), 600);
+    }
+    if ($prev !== null && $now - $prev > 900) { // same threshold as the "cron stopped" alert
+        $done[] = ['start' => $prev, 'end' => null, 'type' => 'gap', 'label' => 'توقف cron (اجرا نشده)', 'sev' => 'bad',
+                   'count' => 1, 'feeds' => [], 'detail' => ''];
+    }
+
+    // --- PHP error_log (same folder as this file) ---
+    $plog = trim(tailFile(__DIR__ . '/error_log', 300000));
+    foreach ($plog === '' ? [] : (preg_split('/\r\n|\n|\r/', $plog) ?: []) as $ln) {
+        if (!preg_match('/^\[(\d{1,2}-\w{3}-\d{4} \d{2}:\d{2}:\d{2}) ([^\]]+)\] (.*)$/u', $ln, $m)) continue;
+        try { $ts = (new DateTime($m[1], new DateTimeZone($m[2])))->getTimestamp(); } catch (Throwable $e) { continue; }
+        if ($ts < $since) continue;
+        $level = 'خطا'; $msg = $m[3];
+        if (preg_match('/^PHP (Fatal error|Parse error|Warning|Notice|Deprecated):\s*(.*)$/u', $msg, $pm)) { $level = $pm[1]; $msg = $pm[2]; }
+        $msg = trim(preg_replace('~/\S*/(?=[^/\s]+\.php)~', '', $msg)); // drop server paths: admin.php:98
+        $add('php:' . md5($level . $msg), 'php', 'خطای PHP (' . $level . ')', ($level === 'Fatal error' || $level === 'Parse error') ? 'bad' : 'warn',
+             $ts, null, mb_substr($msg, 0, 220), 3600);
+    }
+
+    foreach ($open as $i) $done[] = $i;
+    foreach ($done as &$i) $i['feeds'] = array_keys($i['feeds'] ?? []);
+    unset($i);
+    usort($done, function ($a, $b) { return $b['start'] <=> $a['start']; });
+    return array_slice($done, 0, 300);
+}
+
 /** Aggregate everything the dashboard shows into one array (also served as JSON). */
 function buildPayload() {
     global $SERVICES;
@@ -122,6 +206,7 @@ function buildPayload() {
         'users' => $users,
         'news' => ['total' => count($news)],
         'cron' => ['lastRun' => $lastRun, 'errors' => $errors],
+        'incidents' => buildIncidents(time()),
     ];
 }
 
@@ -213,6 +298,25 @@ h2{margin:0;font-size:14.5px;font-weight:700}
 .det section+section{margin-top:14px}
 .line{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px;font-size:13px}
 .blur .pii{filter:blur(6px);user-select:none}
+.tw{overflow-x:auto;margin-top:4px}
+table.inc{width:100%;border-collapse:collapse;font-size:13px;min-width:640px}
+table.inc th{color:var(--mut);font-weight:500;font-size:12px;text-align:right;padding:6px 10px;white-space:nowrap}
+table.inc td{padding:9px 10px;border-top:1px solid var(--line);vertical-align:top}
+table.inc small{display:block;color:var(--mut);font-size:11.5px}
+table.inc .when{white-space:nowrap}
+table.inc .cnt{white-space:nowrap;font-weight:700}
+table.inc .msg{color:var(--mut);font-size:12px;overflow-wrap:anywhere;direction:ltr;unicode-bidi:plaintext;text-align:right;max-width:340px}
+.alert.link{cursor:pointer}
+@media(max-width:620px){
+ table.inc{min-width:0}
+ table.inc thead{display:none}
+ table.inc,table.inc tbody,table.inc tr,table.inc td{display:block}
+ table.inc tr{border-top:1px solid var(--line);padding:10px 2px}
+ table.inc td{border:0;padding:2px 0}
+ table.inc td[data-l]::before{content:attr(data-l) ': ';color:var(--mut);font-weight:400}
+ table.inc td[data-l] .chips{display:inline-flex}
+ table.inc .msg{max-width:none}
+}
 .m-only{display:none}
 @media(max-width:860px){
  .cols{grid-template-columns:minmax(0,1fr)}
@@ -270,6 +374,13 @@ h2{margin:0;font-size:14.5px;font-weight:700}
   </section>
  </div>
 
+ <section class="card" id="incidents" style="margin-bottom:12px">
+  <div class="head"><h2>گزارش خطا و قطعی‌ها <span class="mut" style="font-weight:400;font-size:12px">(به وقت تهران)</span></h2>
+   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="note" id="incNote"></span><div class="seg" id="incSeg"></div></div></div>
+  <div class="filters" id="incFilters"></div>
+  <div class="tw" id="incTable"></div>
+ </section>
+
  <section class="card">
   <div class="head"><h2>کاربران</h2><span class="note" id="ucount"></span></div>
   <div class="tools">
@@ -298,7 +409,9 @@ var TZ = 'Asia/Tehran';
 var dfull = new Intl.DateTimeFormat('fa-IR',{dateStyle:'medium',timeStyle:'short',timeZone:TZ});
 var dshort = new Intl.DateTimeFormat('fa-IR',{month:'short',day:'numeric',timeZone:TZ});
 var dkey = new Intl.DateTimeFormat('en-CA',{timeZone:TZ});
-var state = {q:'',stage:'all',sort:'seen',limit:PAGE,open:{},tab:'svc',allPop:false};
+var state = {q:'',stage:'all',sort:'seen',limit:PAGE,open:{},tab:'svc',allPop:false,incType:'all',incRange:7*86400,incLimit:15};
+var dtime = new Intl.DateTimeFormat('fa-IR',{hour:'2-digit',minute:'2-digit',timeZone:TZ});
+var INC_RANGES=[[86400,'۲۴ ساعت'],[7*86400,'۷ روز'],[14*86400,'۱۴ روز']];
 
 function $(id){return document.getElementById(id);}
 function el(tag,attrs,kids){var x=document.createElement(tag);for(var k in attrs||{})x.setAttribute(k,attrs[k]);
@@ -318,7 +431,8 @@ function renderStatus(){
  s.title='داده‌ها: '+dfull.format(new Date(DATA.now*1000));
  var a=[];
  if(stale) a.push(el('div',{'class':'alert bad'},'دریافت خبر متوقف شده است. کران‌جاب را بررسی کنید.'));
- if(DATA.cron.errors) a.push(el('div',{'class':'alert'},N(DATA.cron.errors)+' خطا در دریافت خبر طی ۲۴ ساعت اخیر'));
+ if(DATA.cron.errors){var al=el('div',{'class':'alert link',title:'مشاهده‌ی جدول خطاها'},N(DATA.cron.errors)+' خطا در دریافت خبر طی ۲۴ ساعت اخیر ← مشاهده‌ی جزئیات');
+  al.onclick=function(){$('incidents').scrollIntoView({behavior:'smooth'});};a.push(al);}
  fill('alerts',a);
 }
 
@@ -428,7 +542,64 @@ function renderList(){
  fill('list',out.length?out:empty('کاربری پیدا نشد.'));
 }
 
-function render(){renderStatus();renderKpis();renderGrowth();renderSignup();renderPopular();renderTopics();renderList();}
+function dur(s){
+ if(s<60) return '';
+ if(s<3600) return N(Math.round(s/60))+' دقیقه';
+ var h=Math.floor(s/3600),m=Math.round((s%3600)/60);
+ if(s>=86400){var d=Math.floor(s/86400),hh=Math.floor((s%86400)/3600);return N(d)+' روز'+(hh?' و '+N(hh)+' ساعت':'');}
+ return N(h)+' ساعت'+(m?' و '+N(m)+' دقیقه':'');
+}
+
+function incRow(i){
+ var start=new Date(i.start*1000),when=[el('span',{},dfull.format(start))];
+ var end=i.end===null?DATA.now:i.end, len=end-i.start;
+ if(i.end===null){when.push(el('small',{},'هنوز ادامه دارد'));if(len>=60)when.push(el('small',{},'مدت: '+dur(len)));}
+ else if(len>=60){
+  var same=dkey.format(start)===dkey.format(new Date(i.end*1000));
+  when.push(el('small',{},'تا '+(same?dtime:dfull).format(new Date(i.end*1000))));
+  when.push(el('small',{},'مدت: '+dur(len)));
+ }
+ var col=i.sev==='bad'?'#FF8A8A':'#F5B94A';
+ var src;
+ if(i.feeds.length){
+  src=el('span',{'class':'chips'},i.feeds.slice(0,3).map(function(f){return el('span',{'class':'chip'},f);})
+   .concat(i.feeds.length>3?[el('span',{'class':'chip mut'},'+'+N(i.feeds.length-3))]:[]));
+ } else src=el('span',{'class':'mut'},i.type==='gap'?'cron':i.type==='php'?'سرور (PHP)':'—');
+ var detail=i.type==='gap'?'cron به مدت '+dur(len)+' اجرا نشده است':i.detail;
+ return el('tr',{},[
+  el('td',{'class':'when'},when),
+  el('td',{},el('span',{'class':'badge',style:'color:'+col+';background:'+col+'22'},i.label)),
+  el('td',{'data-l':'منبع'},src),
+  el('td',{'class':'cnt','data-l':'تعداد'},i.type==='gap'?'—':N(i.count)),
+  el('td',{'class':'msg'},detail)]);
+}
+
+function renderIncidents(){
+ var all=DATA.incidents||[],cut=DATA.now-state.incRange;
+ var inR=all.filter(function(i){return (i.end===null?DATA.now:i.end)>=cut;});
+ $('incNote').textContent=N(inR.length)+' مورد';
+ fill('incSeg',INC_RANGES.map(function(r){
+  var b=el('button',{type:'button','class':r[0]===state.incRange?'on':''},r[1]);
+  b.onclick=function(){state.incRange=r[0];state.incLimit=15;renderIncidents();};return b;}));
+ var types={},order=[];
+ inR.forEach(function(i){if(!types[i.type]){types[i.type]={label:i.label,n:0};order.push(i.type);}types[i.type].n++;});
+ if(state.incType!=='all'&&!types[state.incType]) state.incType='all';
+ order.sort(function(a,b){return types[b].n-types[a].n;});
+ fill('incFilters',[{k:'all',t:'همه',n:inR.length}].concat(order.map(function(k){return {k:k,t:k==='php'?'خطای PHP':types[k].label,n:types[k].n};}))
+  .map(function(f){var b=el('button',{type:'button','class':state.incType===f.k?'on':''},f.t+' '+N(f.n));
+   b.onclick=function(){state.incType=f.k;state.incLimit=15;renderIncidents();};return b;}));
+ var rows=inR.filter(function(i){return state.incType==='all'||i.type===state.incType;});
+ if(!rows.length){fill('incTable',empty('در این بازه خطا یا قطعی‌ای ثبت نشده است. ✓'));return;}
+ var tbl=el('table',{'class':'inc'},[
+  el('thead',{},el('tr',{},['زمان (تهران)','نوع مشکل','منبع','تعداد','جزئیات'].map(function(h){return el('th',{},h);}))),
+  el('tbody',{},rows.slice(0,state.incLimit).map(incRow))]);
+ var out=[tbl];
+ if(rows.length>state.incLimit){var m=el('button',{type:'button','class':'more'},'نمایش '+N(Math.min(15,rows.length-state.incLimit))+' مورد بعدی');
+  m.onclick=function(){state.incLimit+=15;renderIncidents();};out.push(m);}
+ fill('incTable',out);
+}
+
+function render(){renderStatus();renderKpis();renderGrowth();renderSignup();renderPopular();renderTopics();renderIncidents();renderList();}
 var busy=false;
 function refresh(){
  if(busy)return;busy=true;$('ref').disabled=true;
